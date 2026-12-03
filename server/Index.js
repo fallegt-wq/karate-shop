@@ -1,4 +1,5 @@
 import initRegistrationTables from "./db/initRegistrationTables.js";
+import migrateGuardianTags from "./db/migrateGuardianTags.js";
 import { registerParticipantRoutes } from "./routes/participants.js";
 import "dotenv/config";
 import { registerAdminRegistrationsRoutes } from "./routes/adminRegistrations.js";
@@ -29,7 +30,6 @@ import {
   createGroup,
   listAthletes,
   createAthlete,
-  updateAthletePhone,
   listEnrollments,
   createEnrollment,
   listPayments,
@@ -59,6 +59,14 @@ import {
   validateCreateEnrollment,
   validateCreatePayment,
 } from "./validationClub.js";
+import {
+  addGuardianToAthlete,
+  listGuardiansForAthlete,
+  listAthletesForGuardianEmail,
+  listAthleteIdsForGuardianEmail,
+} from "./repo/guardiansRepo.js";
+import { validateCreateOrder } from "./validation.js";
+import { rateLimit } from "./utils/rateLimit.js";
 import { logAudit } from "./utils/auditLog.js";
 import stripe from "./utils/stripe.js";
 import { markOrderPaidAndProcess } from "./services/orderProcessing.js";
@@ -110,6 +118,17 @@ app.use((req, res, next) => {
 initIðkendaSchema();
 initRegistrationTables();
 
+// Flytur eldri "me:netfang"-merki úr athletes.phone yfir í forráðamannatöflurnar.
+// Gerir ekkert eftir fyrstu keyrslu.
+try {
+  const moved = migrateGuardianTags();
+  if (moved.migrated > 0) {
+    console.log(`Guardian migration: ${moved.migrated} tengingar fluttar`);
+  }
+} catch (e) {
+  console.error("Guardian migration failed", e);
+}
+
 const bootstrapDb = getSqliteDb();
 const dojoClub = bootstrapDb.prepare("SELECT id FROM clubs WHERE slug = ?").get("dojo");
 
@@ -130,7 +149,24 @@ function normalizeUrlBase(value) {
   return String(value || "").trim().replace(/\/$/, "");
 }
 function getAppBaseUrl(req) {
-  return "https://karate-shop-app.onrender.com";
+  // 1) FRONTEND_URL ræður þegar hún er sett. Þetta er það sem á að gilda í rekstri.
+  if (FRONTEND_URL) return FRONTEND_URL;
+
+  // 2) Annars er slóðin lesin af beiðninni sjálfri, svo þróun heima virki
+  //    án þess að notandinn sé sendur yfir á aðra útgáfu kerfisins.
+  const origin = normalizeUrlBase(req?.get?.("origin"));
+  if (origin) return origin;
+
+  const host = req?.get?.("host");
+  if (host) {
+    const proto = String(req.get("x-forwarded-proto") || req.protocol || "http")
+      .split(",")[0]
+      .trim();
+    return normalizeUrlBase(`${proto}://${host}`);
+  }
+
+  // 3) Síðasta úrræði: venjuleg þróunarslóð Vite.
+  return "http://localhost:5173";
 }
 /* ==========================
    SIMPLE COOKIE PARSER (NO DEPENDENCY)
@@ -526,15 +562,11 @@ app.get("/api/clubs/:clubSlug/me/role", requireSession, (req, res) => {
    MY ATHLETES (ACCOUNT)
    ========================== */
 
-const TAG = "me:";
-
 app.get("/api/clubs/:clubSlug/me/athletes", requireSession, (req, res) => {
   try {
     const { clubSlug } = req.params;
-    const tag = TAG + String(req.user.email || "").toLowerCase();
-    const all = listAthletes(clubSlug, "");
-    const mine = (all || []).filter((a) => String(a.phone || "") === tag);
-    res.json({ athletes: mine });
+    const athletes = listAthletesForGuardianEmail(clubSlug, req.user.email);
+    res.json({ athletes });
   } catch (e) {
     res.status(500).json({ error: "SERVER_ERROR", message: e?.message || "Failed" });
   }
@@ -543,21 +575,61 @@ app.get("/api/clubs/:clubSlug/me/athletes", requireSession, (req, res) => {
 app.post("/api/clubs/:clubSlug/me/athletes", requireSession, (req, res) => {
   try {
     const { clubSlug } = req.params;
-    const tag = TAG + String(req.user.email || "").toLowerCase();
+    const email = String(req.user.email || "").trim().toLowerCase();
 
     const raw = {
       first_name: req.body?.first_name,
       last_name: req.body?.last_name,
       kennitala: req.body?.kennitala,
-      phone: tag,
+      phone: req.body?.phone ?? null,
       email: null,
     };
 
     const data = validateCreateAthlete(raw);
     const row = createAthlete(clubSlug, data);
+
+    addGuardianToAthlete(clubSlug, row.id, { email, name: req.user?.name || null });
+
     res.status(201).json(row);
   } catch (e) {
     res.status(400).json({ error: "BAD_REQUEST", message: e?.message || "Invalid athlete" });
+  }
+});
+
+// Námskeiðsskráningar barna sem notandinn er forráðamaður fyrir. Þetta vantaði:
+// foreldri sá greiðslur og pantanir á sínu svæði en ekki námskeiðin sjálf.
+app.get("/api/clubs/:clubSlug/me/registrations", requireSession, (req, res) => {
+  try {
+    const { clubSlug } = req.params;
+    const athleteIds = listAthleteIdsForGuardianEmail(clubSlug, req.user.email);
+
+    if (!athleteIds.length) {
+      return res.json({ registrations: [] });
+    }
+
+    const db = getSqliteDb();
+    const slug = String(clubSlug || "").trim().toLowerCase();
+    const placeholders = athleteIds.map(() => "?").join(",");
+
+    const registrations = db
+      .prepare(
+        `
+        SELECT
+          cr.*,
+          a.first_name AS athlete_first_name,
+          a.last_name  AS athlete_last_name
+        FROM course_registrations cr
+        JOIN athletes a ON a.id = cr.athlete_id
+        WHERE cr.club_slug = ?
+          AND cr.athlete_id IN (${placeholders})
+        ORDER BY cr.created_at DESC
+        `
+      )
+      .all(slug, ...athleteIds);
+
+    res.json({ registrations });
+  } catch (e) {
+    res.status(500).json({ error: "SERVER_ERROR", message: e?.message || "Failed" });
   }
 });
 
@@ -602,19 +674,18 @@ app.post("/api/clubs/:clubSlug/club/athletes/:athleteId/claim", requireSession, 
       return res.status(404).json({ error: "NOT_FOUND" });
     }
 
-    const tag = TAG + email;
-    const currentPhone = String(athlete.phone || "");
-    if (currentPhone.startsWith(TAG) && currentPhone !== tag) {
-      return res.status(409).json({
-        error: "ALREADY_CLAIMED",
-        message: "Athlete is already claimed by another account",
-      });
-    }
+    // Iðkandi má eiga fleiri en einn forráðamann, svo það er engin ástæða til
+    // að hafna því að annar aðstandandi skrái sig líka. Áður var þessu hafnað
+    // af því að tengingin komst aðeins fyrir í einum reit.
+    addGuardianToAthlete(clubSlug, athleteId, {
+      email,
+      name: req.user?.name || null,
+    });
 
-    const updated = updateAthletePhone(clubSlug, athleteId, tag);
-    if (!updated) return res.status(404).json({ error: "NOT_FOUND" });
-
-    res.json(updated);
+    res.json({
+      athlete_id: Number(athleteId),
+      guardians: listGuardiansForAthlete(clubSlug, athleteId),
+    });
   } catch (e) {
     res.status(400).json({ error: "BAD_REQUEST", message: e?.message || "Failed" });
   }
@@ -624,25 +695,37 @@ app.post("/api/clubs/:clubSlug/club/athletes/:athleteId/claim", requireSession, 
    ORDERS
    ========================== */
 
-app.post("/api/clubs/:clubSlug/orders", async (req, res) => {
-  try {
-    let buyerEmail = null;
-    const cookies = parseCookies(req);
-    const token = cookies[SESSION_COOKIE_NAME];
-    const session = readSession(token);
+// Leiðin er vísvitandi opin: gestur á að geta pantað og skráð barn án þess
+// að stofna aðgang. Hún er því varin með sannprófun og hraðatakmörkun í stað
+// innskráningar, svo tómar og sjálfvirkar pantanir komist ekki inn.
+app.post(
+  "/api/clubs/:clubSlug/orders",
+  rateLimit({ windowMs: 60000, max: 10 }),
+  async (req, res) => {
+    try {
+      validateCreateOrder(req.body);
 
-    if (session?.email) {
-      buyerEmail = String(session.email || "").trim().toLowerCase();
+      let buyerEmail = null;
+      const cookies = parseCookies(req);
+      const token = cookies[SESSION_COOKIE_NAME];
+      const session = readSession(token);
+
+      if (session?.email) {
+        buyerEmail = String(session.email || "").trim().toLowerCase();
+      }
+
+      const row = await createOrder(req.params.clubSlug, req.body, buyerEmail);
+      res.status(201).json(row);
+    } catch (e) {
+      res.status(400).json({ error: "BAD_REQUEST", message: e?.message || "Invalid order" });
     }
-
-    const row = await createOrder(req.params.clubSlug, req.body, buyerEmail);
-    res.status(201).json(row);
-  } catch (e) {
-    res.status(400).json({ error: "BAD_REQUEST", message: e?.message || "Invalid order" });
   }
-});
+);
 
-app.post("/api/clubs/:clubSlug/checkout/stripe", async (req, res) => {
+app.post(
+  "/api/clubs/:clubSlug/checkout/stripe",
+  rateLimit({ windowMs: 60000, max: 10 }),
+  async (req, res) => {
   try {
     if (!stripe) {
       return res.status(503).json({
@@ -720,7 +803,8 @@ app.post("/api/clubs/:clubSlug/checkout/stripe", async (req, res) => {
       message: "Stripe error",
     });
   }
-});
+  }
+);
 
 app.get("/api/clubs/:clubSlug/me/orders", requireSession, async (req, res) => {
   try {
@@ -839,48 +923,6 @@ app.patch("/api/clubs/:clubSlug/orders/:orderId/payment", async (req, res) => {
     res.json(result.order);
   } catch (e) {
     res.status(400).json({ error: "BAD_REQUEST", message: e?.message || "Invalid payment" });
-  }
-});
-
-app.get("/api/clubs/:clubSlug/orders/:orderId/public", async (req, res) => {
-  try {
-    const order = await getOrder(req.params.clubSlug, req.params.orderId);
-
-    if (!order) {
-      return res.status(404).json({ error: "NOT_FOUND" });
-    }
-
-    const status = String(order.status || "").toUpperCase();
-    const paymentStatus = String(order.payment?.status || "").toUpperCase();
-
-    const isPaid = paymentStatus === "PAID";
-    const isFulfilled = status === "FULFILLED";
-    const isProcessing = isPaid && !isFulfilled;
-    const isReady = isPaid || isFulfilled;
-
-    res.json({
-      order_id: order.order_id,
-      status: order.status,
-      payment_status: order.payment?.status,
-      processing_status: isFulfilled
-        ? "FULFILLED"
-        : isProcessing
-        ? "PROCESSING"
-        : isPaid
-        ? "PAID"
-        : "PENDING",
-      is_paid: isPaid,
-      is_fulfilled: isFulfilled,
-      is_processing: isProcessing,
-      is_ready: isReady,
-      buyer_email: order.buyer_email,
-      total_amount: order.total_amount,
-      items: order.body?.items || [],
-      registrations: order.body?.registrations || [],
-      created_at: order.created_at,
-    });
-  } catch (e) {
-    res.status(500).json({ error: "SERVER_ERROR" });
   }
 });
 

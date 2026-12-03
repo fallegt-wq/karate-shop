@@ -79,6 +79,34 @@ export function initIðkendaSchema() {
       FOREIGN KEY (club_id) REFERENCES clubs(id) ON DELETE CASCADE
     );
 
+    -- Forráðamenn. Tengingin milli innskráðs notanda og iðkanda liggur hér,
+    -- ekki í phone-dálki athletes. Eitt foreldri getur átt mörg börn og einn
+    -- iðkandi getur átt fleiri en einn forráðamann.
+    CREATE TABLE IF NOT EXISTS guardians (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      club_id INTEGER NOT NULL,
+      email TEXT NOT NULL,
+      name TEXT,
+      national_id TEXT,
+      phone TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (club_id) REFERENCES clubs(id) ON DELETE CASCADE,
+      UNIQUE (club_id, email)
+    );
+
+    CREATE TABLE IF NOT EXISTS guardian_athletes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      club_id INTEGER NOT NULL,
+      guardian_id INTEGER NOT NULL,
+      athlete_id INTEGER NOT NULL,
+      relationship TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (club_id) REFERENCES clubs(id) ON DELETE CASCADE,
+      FOREIGN KEY (guardian_id) REFERENCES guardians(id) ON DELETE CASCADE,
+      FOREIGN KEY (athlete_id) REFERENCES athletes(id) ON DELETE CASCADE,
+      UNIQUE (club_id, guardian_id, athlete_id)
+    );
+
     CREATE TABLE IF NOT EXISTS enrollments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       club_id INTEGER NOT NULL,
@@ -201,6 +229,9 @@ export function initIðkendaSchema() {
 
     CREATE INDEX IF NOT EXISTS idx_groups_club ON groups(club_id);
     CREATE INDEX IF NOT EXISTS idx_athletes_club ON athletes(club_id);
+    CREATE INDEX IF NOT EXISTS idx_guardians_email ON guardians(club_id, email);
+    CREATE INDEX IF NOT EXISTS idx_guardian_athletes_guardian ON guardian_athletes(club_id, guardian_id);
+    CREATE INDEX IF NOT EXISTS idx_guardian_athletes_athlete ON guardian_athletes(club_id, athlete_id);
     CREATE INDEX IF NOT EXISTS idx_enrollments_active ON enrollments(club_id, athlete_id, end_date);
     CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(club_id, status);
 

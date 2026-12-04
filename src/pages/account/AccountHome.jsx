@@ -174,6 +174,12 @@ export default function AccountHome() {
               icon="Íþr"
             />
             <Tile
+              to={`/c/${clubSlug}/account/registrations`}
+              title="Námskeið"
+              desc="Námskeið sem iðkendur á þinni forsjá eru skráðir á."
+              icon="Nám"
+            />
+            <Tile
               to={`/c/${clubSlug}/account/payments`}
               title="Greiðslur"
               desc="Greiðslur og reikningar."

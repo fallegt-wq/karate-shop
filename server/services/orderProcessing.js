@@ -1,6 +1,7 @@
 // server/services/orderProcessing.js
 import { getSqliteDb, ensureClubBySlug } from "../sqlite.js";
 import { createAthlete, createPayment } from "../repo/clubAdminRepo.js";
+import { addGuardianToAthlete } from "../repo/guardiansRepo.js";
 import {
   getOrder,
   updateOrderPayment,
@@ -58,31 +59,65 @@ function createOrFindAthlete({
   const club = ensureClubBySlug(clubSlug);
 
   const { first_name, last_name } = splitName(athleteName);
+  const nationalId = String(kennitala || "").replace(/\D/g, "");
 
-  const existing = db
-    .prepare(
+  // Kennitala auðkennir iðkanda með vissu. Nafn gerir það ekki: tveir
+  // jafnaldrar með sama nafn í sama félagi myndu renna saman í eina færslu,
+  // og innsláttarvilla býr til tvítak. Kennitalan er því notuð þegar hún er
+  // til staðar og nafnið aðeins þegar hún vantar.
+  let existing = null;
+
+  if (nationalId) {
+    existing = db
+      .prepare(
+        `
+        SELECT *
+        FROM athletes
+        WHERE club_id = ?
+          AND replace(replace(coalesce(national_id,''), '-', ''), ' ', '') = ?
+        LIMIT 1
       `
-      SELECT *
-      FROM athletes
-      WHERE club_id = ?
-        AND lower(first_name) = lower(?)
-        AND lower(last_name) = lower(?)
-      LIMIT 1
-    `
-    )
-    .get(club.id, first_name, last_name);
+      )
+      .get(club.id, nationalId);
+  }
 
-  if (existing) return existing;
+  if (!existing) {
+    existing = db
+      .prepare(
+        `
+        SELECT *
+        FROM athletes
+        WHERE club_id = ?
+          AND lower(first_name) = lower(?)
+          AND lower(last_name) = lower(?)
+        LIMIT 1
+      `
+      )
+      .get(club.id, first_name, last_name);
+  }
 
-  return createAthlete(clubSlug, {
-    first_name,
-    last_name,
-    national_id: kennitala || null,
-    email: normalizeEmail(buyerEmail),
-    phone: buyerEmail ? `me:${buyerEmail}` : null,
-    birthdate: birthDate || null,
-    notes: null,
-  });
+  const athlete =
+    existing ||
+    createAthlete(clubSlug, {
+      first_name,
+      last_name,
+      national_id: kennitala || null,
+      email: normalizeEmail(buyerEmail),
+      phone: null,
+      birthdate: birthDate || null,
+      notes: null,
+    });
+
+  // Kaupandinn verður forráðamaður iðkandans. Þannig sér hann barnið sitt á
+  // sínu svæði þegar hann skráir sig inn með sama netfangi, og símanúmerareitur
+  // iðkandans helst laus fyrir raunverulegt símanúmer.
+  const guardianEmail = normalizeEmail(buyerEmail);
+
+  if (guardianEmail) {
+    addGuardianToAthlete(clubSlug, athlete.id, { email: guardianEmail });
+  }
+
+  return athlete;
 }
 
 function createCourseRegistration({
@@ -209,26 +244,29 @@ function processRegistrationItem(clubSlug, order, item) {
 export async function processOrderAfterPayment(clubSlug, orderId) {
   const db = getSqliteDb();
 
+  // getOrder er async. Það verður að bíða eftir því ÁÐUR en farið er inn í
+  // db.transaction(), því better-sqlite3 keyrir transaction samstillt og
+  // skilar annars Promise í stað pöntunarinnar.
+  const order = await getOrder(clubSlug, orderId);
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  if (String(order?.status || "").toUpperCase() === "FULFILLED") {
+    return {
+      ok: true,
+      alreadyProcessed: true,
+      order,
+      results: [],
+    };
+  }
+
+  const items = Array.isArray(order?.body?.items) ? order.body.items : [];
+  const regItems = items.filter(
+    (i) => String(i?.type || "").toUpperCase() === "REGISTRATION"
+  );
+
   const tx = db.transaction(() => {
-    const order = getOrder(clubSlug, orderId);
-    if (!order) {
-      throw new Error("Order not found");
-    }
-
-    if (String(order?.status || "").toUpperCase() === "FULFILLED") {
-      return {
-        ok: true,
-        alreadyProcessed: true,
-        order,
-        results: [],
-      };
-    }
-
-    const items = Array.isArray(order?.body?.items) ? order.body.items : [];
-    const regItems = items.filter(
-      (i) => String(i?.type || "").toUpperCase() === "REGISTRATION"
-    );
-
     const results = [];
 
     for (const item of regItems) {
@@ -236,17 +274,19 @@ export async function processOrderAfterPayment(clubSlug, orderId) {
       results.push(result);
     }
 
-    updateOrderStatus(clubSlug, orderId, "FULFILLED");
-
-    return {
-      ok: true,
-      alreadyProcessed: false,
-      order: getOrder(clubSlug, orderId),
-      results,
-    };
+    return results;
   });
 
-  return tx();
+  const results = tx();
+
+  await updateOrderStatus(clubSlug, orderId, "FULFILLED");
+
+  return {
+    ok: true,
+    alreadyProcessed: false,
+    order: await getOrder(clubSlug, orderId),
+    results,
+  };
 }
 
 async function ensureReceiptEmailSent(clubSlug, order) {

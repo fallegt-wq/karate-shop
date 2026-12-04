@@ -19,6 +19,7 @@ const LazyAccountHome = React.lazy(() => import("./pages/account/AccountHome.jsx
 const LazyMyAthletes = React.lazy(() => import("./pages/account/MyAthletes.jsx"));
 const LazyMessages = React.lazy(() => import("./pages/account/Messages.jsx"));
 const LazyPayments = React.lazy(() => import("./pages/account/Payments.jsx"));
+const LazyMyRegistrations = React.lazy(() => import("./pages/account/MyRegistrations.jsx"));
 const LazyOrders = React.lazy(() => import("./pages/account/Orders.jsx"));
 
 const LazyAdminDashboard = React.lazy(() => import("./pages/admin/AdminDashboard.jsx"));
@@ -336,6 +337,21 @@ export default function App() {
                 <ErrorBoundary>
                   <SuspenseWrap label="Payments">
                     <LazyPayments />
+                  </SuspenseWrap>
+                </ErrorBoundary>
+              </RequireSession>
+            </RouteShell>
+          }
+        />
+
+        <Route
+          path="/c/:clubSlug/account/registrations"
+          element={
+            <RouteShell>
+              <RequireSession>
+                <ErrorBoundary>
+                  <SuspenseWrap label="MyRegistrations">
+                    <LazyMyRegistrations />
                   </SuspenseWrap>
                 </ErrorBoundary>
               </RequireSession>

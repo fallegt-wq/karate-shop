@@ -186,22 +186,30 @@ export function listPayments(clubSlug, status = "") {
   return db.prepare(sql).all(...params);
 }
 
+// Iðkendur sem netfangið er skráður forráðamaður fyrir. Áður var leitað að
+// merkinu "me:netfang" í phone-dálki athletes; tengingin liggur nú í
+// guardian_athletes svo símanúmerareiturinn sé laus og iðkandi geti átt
+// fleiri en einn forráðamann.
+function athleteIdsForGuardianEmail(db, clubId, userEmail) {
+  const email = String(userEmail || "").trim().toLowerCase();
+  if (!email.includes("@")) return [];
+
+  return db
+    .prepare(
+      `SELECT ga.athlete_id AS id
+       FROM guardian_athletes ga
+       JOIN guardians g ON g.id = ga.guardian_id
+       WHERE ga.club_id = ? AND g.email = ?`
+    )
+    .all(clubId, email)
+    .map((r) => Number(r.id));
+}
+
 export function listPaymentsForUser(clubSlug, userEmail, status = "") {
   const db = getSqliteDb();
   const club = ensureClubBySlug(clubSlug);
 
-  const email = String(userEmail || "").trim().toLowerCase();
-  const tag = `me:${email}`;
-  if (!email.includes("@")) return [];
-
-  const athleteIds = db
-    .prepare(
-      `SELECT id
-       FROM athletes
-       WHERE club_id = ? AND phone = ?`
-    )
-    .all(club.id, tag)
-    .map((r) => Number(r.id));
+  const athleteIds = athleteIdsForGuardianEmail(db, club.id, userEmail);
 
   if (athleteIds.length === 0) return [];
 
@@ -230,20 +238,7 @@ export function listPaymentsSummaryForUser(clubSlug, userEmail) {
   const db = getSqliteDb();
   const club = ensureClubBySlug(clubSlug);
 
-  const email = String(userEmail || "").trim().toLowerCase();
-  const tag = `me:${email}`;
-  if (!email.includes("@")) {
-    return { total_count: 0, total_amount_isk: 0, by_status: [] };
-  }
-
-  const athleteIds = db
-    .prepare(
-      `SELECT id
-       FROM athletes
-       WHERE club_id = ? AND phone = ?`
-    )
-    .all(club.id, tag)
-    .map((r) => Number(r.id));
+  const athleteIds = athleteIdsForGuardianEmail(db, club.id, userEmail);
 
   if (athleteIds.length === 0) {
     return { total_count: 0, total_amount_isk: 0, by_status: [] };

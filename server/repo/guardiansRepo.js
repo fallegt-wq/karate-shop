@@ -95,21 +95,52 @@ export function addGuardianToAthlete(clubSlug, athleteId, payload) {
   };
 }
 
-/** Verify athlete is claimed by this user (phone tag me:<email>) */
+/** Iðkendur sem þetta netfang er skráð forráðamaður fyrir. */
+export function listAthletesForGuardianEmail(clubSlug, email) {
+  const db = getSqliteDb();
+  const club = ensureClubBySlug(clubSlug);
+  const e = normEmail(email);
+
+  if (!e.includes("@")) return [];
+
+  return db
+    .prepare(
+      `
+      SELECT a.*, ga.relationship
+      FROM guardian_athletes ga
+      JOIN guardians g ON g.id = ga.guardian_id
+      JOIN athletes a ON a.id = ga.athlete_id
+      WHERE ga.club_id = ? AND g.email = ?
+      ORDER BY a.first_name ASC, a.last_name ASC
+      `
+    )
+    .all(club.id, e);
+}
+
+/** Auðkenni iðkenda sem þetta netfang er forráðamaður fyrir. */
+export function listAthleteIdsForGuardianEmail(clubSlug, email) {
+  return listAthletesForGuardianEmail(clubSlug, email).map((a) => Number(a.id));
+}
+
+/** Staðfestir að þetta netfang sé skráður forráðamaður iðkandans. */
 export function isAthleteClaimedByEmail(clubSlug, athleteId, email) {
   const db = getSqliteDb();
   const club = ensureClubBySlug(clubSlug);
-  const tag = `me:${normEmail(email)}`;
+  const e = normEmail(email);
+
+  if (!e.includes("@")) return false;
 
   const row = db
     .prepare(
-      `SELECT id
-       FROM athletes
-       WHERE club_id = ?
-         AND id = ?
-         AND lower(coalesce(phone,'')) = ?`
+      `
+      SELECT ga.id
+      FROM guardian_athletes ga
+      JOIN guardians g ON g.id = ga.guardian_id
+      WHERE ga.club_id = ? AND ga.athlete_id = ? AND g.email = ?
+      LIMIT 1
+      `
     )
-    .get(club.id, Number(athleteId), tag);
+    .get(club.id, Number(athleteId), e);
 
   return !!row;
 }

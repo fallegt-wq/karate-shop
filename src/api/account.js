@@ -46,11 +46,20 @@ export async function listMyAthletes(clubSlug) {
   return httpJson(`/api/clubs/${clubSlug}/me/athletes`, { method: "GET" });
 }
 
-export async function createMyAthlete(clubSlug, { first_name, last_name, kennitala }) {
+export async function createMyAthlete(clubSlug, { first_name, last_name, kennitala, phone }) {
   return httpJson(`/api/clubs/${clubSlug}/me/athletes`, {
     method: "POST",
-    body: { first_name, last_name, kennitala },
+    body: { first_name, last_name, kennitala, phone },
   });
+}
+
+/* ==========================
+   MY REGISTRATIONS (requires session)
+   Námskeið sem iðkendur í forsjá notandans eru skráðir á.
+   ========================== */
+
+export async function listMyRegistrations(clubSlug) {
+  return httpJson(`/api/clubs/${clubSlug}/me/registrations`, { method: "GET" });
 }
 
 /* ==========================
